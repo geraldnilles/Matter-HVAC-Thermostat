@@ -1,0 +1,17 @@
+{
+  "mqtt": {
+    "broker": "amdbeelink.lan",
+    "port": 1883,
+    "username": "mqttuser",
+    "password": "CHANGE_ME",
+    "client_id": "thermostat-automations",
+    "keepalive": 60,
+    "tls": false
+  },
+  "thermostat": {
+    "topic": "matterbridge",
+    "device_id": "thermostat"
+  },
+  "act_on_startup": false,
+  "reconnect_delay": 5
+}

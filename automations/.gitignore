@@ -1,0 +1,6 @@
+# Local secrets (real broker credentials) -- never commit
+config.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]
