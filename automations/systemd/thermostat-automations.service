@@ -1,18 +1,17 @@
 [Unit]
 Description=Thermostat <-> Whole-House-Fan MQTT Interlock Automation
-Documentation=file:/usr/share/thermostat-automations/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Environment=PYTHONUNBUFFERED=1
 Type=simple
-WorkingDirectory=/usr/share/thermostat-automations
-ExecStart=/usr/bin/python3 /usr/share/thermostat-automations/automation.py --config /etc/thermostat-automations/config.json
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h/.local/share/thermostat-automations
+ExecStart=%h/.local/share/thermostat-automations/venv/bin/python %h/.local/share/thermostat-automations/automation.py --config %h/.config/thermostat-automations/config.json
 Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

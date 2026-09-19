@@ -91,9 +91,25 @@ project `venv`), not the bare system `python3`.
 
 ## Install
 
-`make install` (from this folder) copies the service to
-`/usr/share/thermostat-automations/`, seeds
-`/etc/thermostat-automations/config.json` (mode 600, only if absent) and installs
-`thermostat-automations.service`. Standard packaging vars are honoured:
-`DESTDIR`, `PREFIX`, `SYSCONFDIR`, `UNITDIR`, `PYTHON`. None of this touches any
-thermostat install path.
+`make install` (from this folder, **no sudo**) installs a **systemd *user*
+service** under the invoking user's home, with a self-contained venv:
+
+1. `python3 -m venv ~/.local/share/thermostat-automations/venv` +
+   `pip install -r requirements.txt` (only `paho-mqtt`) into it.
+2. `automation.py` copied to `~/.local/share/thermostat-automations/`.
+3. Config seeded at `~/.config/thermostat-automations/config.json`
+   (mode 600, only if absent) from `config.example.json`.
+4. `systemd/thermostat-automations.service` installed verbatim to
+   `~/.config/systemd/user/`, followed by `systemctl --user daemon-reload`.
+
+The unit is **not** templated. It uses systemd's `%h` (home) specifier and runs
+the venv interpreter:
+`ExecStart=%h/.local/share/thermostat-automations/venv/bin/python
+%h/.../automation.py --config %h/.config/thermostat-automations/config.json`.
+It ends with `WantedBy=default.target` and is managed with `systemctl --user`.
+
+There are deliberately **no** packaging variables (`DESTDIR`/`PREFIX`/etc.) --
+this is a personal user-level install, not a distro package. Helper targets:
+`install`, `venv`, `config`, `unit`, `enable`, `disable`, `start`, `stop`,
+`restart`, `status`, `logs`, `uninstall`. Re-running `install` is idempotent and
+never clobbers an existing config.

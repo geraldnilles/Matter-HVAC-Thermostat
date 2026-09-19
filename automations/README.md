@@ -35,11 +35,18 @@ $EDITOR config.json
 # run in the foreground
 python3 automation.py --config config.json
 
-# or install as a systemd service
-sudo make install
-sudo systemctl daemon-reload
-sudo systemctl enable --now thermostat-automations.service
+# or install as a systemd *user* service (no sudo needed).
+# This sets up its own venv and installs paho-mqtt into it.
+make install
+$EDITOR ~/.config/thermostat-automations/config.json
+make enable            # enable + start
+make status            # check it
+make logs              # follow the journal
 ```
+
+The service runs under the invoking user's systemd manager
+(`systemctl --user`) and starts at login. See **Install** below for details.
+
 
 ## Configuration
 
@@ -56,6 +63,44 @@ sudo systemctl enable --now thermostat-automations.service
 | `thermostat.topic` / `thermostat.device_id` | matterbridge-mqtt base topic + device id |
 | `act_on_startup` | act on retained states at startup (default false: baseline only) |
 | `reconnect_delay` | seconds between reconnect attempts |
+
+## Install (systemd user service)
+
+`make install` (run **without sudo**) does three things:
+
+1. Creates a Python **venv** at `~/.local/share/thermostat-automations/venv`
+   and `pip install`s `requirements.txt` (`paho-mqtt`) into it.
+2. Copies `automation.py` next to the venv and seeds a config
+   (`~/.config/thermostat-automations/config.json`, mode 600, only if absent).
+3. Installs the unit to
+   `~/.config/systemd/user/thermostat-automations.service`.
+
+Everything lives under your home directory:
+
+| What | Where |
+|---|---|
+| program + venv | `~/.local/share/thermostat-automations/` |
+| config (mode 600) | `~/.config/thermostat-automations/config.json` |
+| unit | `~/.config/systemd/user/thermostat-automations.service` |
+
+The unit is a plain `WantedBy=default.target` user service. It references the
+venv interpreter and uses systemd's `%h` (home) specifier, so no path rewriting
+happens at install time.
+
+Commands (all use `systemctl --user`):
+
+```bash
+make install     # create venv + install files, config and unit
+make enable      # install + enable --now
+make status      # service status
+make logs        # journalctl --user -u ... -f
+make restart     # restart
+make disable     # stop + disable
+make uninstall   # disable + remove files/venv (config is kept)
+```
+
+Re-running `make install` is safe: an existing config is never overwritten and
+the venv is reused.
 
 ## Tests
 
