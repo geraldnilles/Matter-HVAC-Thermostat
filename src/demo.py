@@ -32,7 +32,9 @@ SAMPLE_SECONDS = 60
 MAX_HISTORY = HISTORY_MINUTES
 
 HYSTERESIS = 0.5               # °F, centered on setpoint (AGENTS.md)
+HEAT_CUTOFF_OFFSET = 0.5       # °F early heating cutoff for residual heat
 MIN_DWELL_SECONDS = 120        # °s, AGENTS.md minimum state dwell
+HEAT_PURGE_SECONDS = 240       # s, post-heating fan purge duration
 
 # Room temperature model
 AMBIENT_MEAN = 68.0            # °F daily mean outdoor temperature
@@ -121,6 +123,7 @@ class DemoSimulator:
         self.now = now if now is not None else time.time()
         self.action = "idle"
         self.action_since = self.now
+        self._heat_purge_active = False
 
         self.history = deque(maxlen=MAX_HISTORY)
         self._avg = self._min = self._max = 0.0
@@ -167,7 +170,7 @@ class DemoSimulator:
         # its band; otherwise it would shut off the instant it crossed the
         # setpoint.
         if current == "heating":
-            want_heat = min_temp < self.heat + HYSTERESIS
+            want_heat = min_temp < self.heat + HYSTERESIS - HEAT_CUTOFF_OFFSET
         else:
             want_heat = min_temp <= self.heat - HYSTERESIS
 
@@ -211,8 +214,15 @@ class DemoSimulator:
             return self.action
         if now - self.action_since < MIN_DWELL_SECONDS:
             return self.action
+        if (
+            self.action == "fan"
+            and self._heat_purge_active
+            and demand == "idle"
+            and now - self.action_since < HEAT_PURGE_SECONDS
+        ):
+            return "fan"
         # Post-cycle purge: after heating/cooling completes with fan_mode=auto,
-        # run the fan for one dwell period before returning to idle.
+        # run the fan before returning to idle.
         if self.action in ("heating", "cooling") and demand == "idle" \
                 and self.fan == "auto":
             return "fan"
@@ -253,6 +263,9 @@ class DemoSimulator:
 
         new_action = self.choose_action(mn, mx, self.now)
         if new_action != self.action:
+            self._heat_purge_active = (
+                self.action == "heating" and new_action == "fan"
+            )
             self.action = new_action
             self.action_since = self.now
 
@@ -355,6 +368,7 @@ class DemoSimulator:
                 room.temp = round(ambient + room.offset, 2)
             self.action = "idle"
             self.action_since = self.now
+            self._heat_purge_active = False
             self.history.clear()
 
             ticks = hours * 3600 // self.interval - 1

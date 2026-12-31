@@ -148,7 +148,7 @@ class ControlEnv:
     # ------------------------------------------------------------------ #
     def make_daemon(self, current_action=None, startup_complete=None,
                     start_time=None, last_state_change=None,
-                    prev_cool=None, prev_heat=None):
+                    prev_cool=None, prev_heat=None, heat_purge_active=False):
         daemon = object.__new__(self.control.ControlDaemon)
         daemon.current_action = (
             current_action if current_action is not None
@@ -165,6 +165,11 @@ class ControlEnv:
         # None means "no prior observation" -> symmetric fallback.
         daemon._prev_cool = prev_cool
         daemon._prev_heat = prev_heat
+        # Heat-purge latch (bypassed __init__); FAN states may pin it True.
+        daemon._heat_purge_active = (
+            heat_purge_active
+            and current_action == self.control.HvacAction.FAN
+        )
         return daemon
 
     def restore(self):

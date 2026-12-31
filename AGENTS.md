@@ -141,8 +141,10 @@ All defined as module-level constants in the daemons. They are safety- or comfor
 | `CLOCK_JUMP_THRESHOLD` | 10.0 s | wall-vs-mono drift treated as an NTP clock step |
 | `SCANNER_WATCHDOG_TIMEOUT` | 45.0 s | restart BleakScanner if no advertisements for this long |
 | `HYSTERESIS` | 0.5 °F | ±0.5 °F around setpoint (1 °F swing) |
+| `HEAT_CUTOFF_OFFSET` | 0.5 °F | early heating cutoff offset to compensate for residual heat (in `src/control.py`; mirrored in `src/demo.py`) |
 | `MIN_SETPOINT_GAP` | 8.0 °F | heat/cool separation (auto-expands symmetrically around midpoint) |
 | `MIN_DWELL_TIME` | 120 s | minimum time between state transitions — overrides even manual commands (compressor protection) |
+| `HEAT_PURGE_TIME` | 240 s | post-heating fan purge duration (in `src/control.py`; mirrored as `HEAT_PURGE_SECONDS` in `src/demo.py`) |
 | `STARTUP_DELAY` | 60 s | control daemon startup safety delay |
 | `POLL_INTERVAL` | 1.0 s | control/gpio loop cadence |
 | MQTT `POLL_INTERVAL` | 5.0 s | state topic publish cadence |
@@ -169,7 +171,7 @@ Data path: BLE advertisements → per-sensor rolling buffer → aggregation → 
 ## Thermostat logic invariants (`src/control.py`)
 
 - **Heating** compares `min_temp` (coldest room) vs `set_temp_heat`; **cooling** compares `max_temp` vs `set_temp_cool`.
-- Hysteresis: ON below `set − 0.5`, OFF above `set + 0.5`. Active state uses "continue until satisfied" logic; inactive state uses demand detection.
+- Hysteresis: ON below `set − 0.5`, OFF above `set + 0.5`. Active state uses "continue until satisfied" logic; inactive state uses demand detection. Heating cuts off early at `set_temp_heat + HYSTERESIS - HEAT_CUTOFF_OFFSET` so residual heat coasting during the post-cycle fan purge lands near the target setpoint; cooling stays symmetric at `±HYSTERESIS`. (`HEAT_CUTOFF_OFFSET` must stay strictly below `2 * HYSTERESIS` or the off threshold could fall below the on threshold.)
 - **Auto mode conflict:** if both heat and cool demand, the larger deviation from setpoint wins; an already-active action takes priority.
 - **`fan_mode: on`** → `hvac_action = fan` whenever the system would otherwise be idle, even in `system_mode: off`. Purpose: keeps air circulating through the home while `system_mode` is `off` (or between cycles).
 - **`system_mode: off`** forces Compressor and Heat relays OFF; only the `fan_mode` override can still run the fan.
@@ -179,7 +181,7 @@ Data path: BLE advertisements → per-sensor rolling buffer → aggregation → 
 - Setpoint separation is re-derived from local IPC values on every cycle; adjusted setpoints are **written back** to IPC so the UI/MQTT show effective values. Setpoint separation expands symmetrically around a midpoint **snapped to the nearest whole degree** (see `utils.round_degree()`); all setpoint writes (MQTT, WebUI) are snapped to the nearest whole degree to prevent fractional artifacts, and control snaps its IPC inputs on every cycle so stale fractional values self-heal.
 - The 120 s dwell timer blocks *all* state changes (checked before any write) — it is not bypassed by user commands. Example: if the user switches mode to `off` while actively cooling, the compressor keeps running until the full 120 s cooling cycle completes before relays drop.
 - **Startup safety rationale:** after a crash/restart the daemon's in-memory record of the last state change is lost, so the Control Daemon itself pauses `STARTUP_DELAY` (60 s) before any logic or `hvac_action` writes. The GPIO daemon adds a *separate* 60 s boot delay via `ExecStartPre=/bin/sleep 60` (compressor protection after power loss).
-- **Post-cycle fan purge:** When heating or cooling satisfies demand, the daemon transitions to `hvac_action = fan` for `MIN_DWELL_TIME` (120 s) before returning to `idle` (if `fan_mode: auto`), extracting residual thermal energy from the HVAC unit.
+- **Post-cycle fan purge:** When heating or cooling satisfies demand, the daemon transitions to `hvac_action = fan` before returning to `idle` (if `fan_mode: auto`), extracting residual thermal energy from the HVAC unit. A cooling purge holds for `MIN_DWELL_TIME` (120 s), whereas a heating purge holds for `HEAT_PURGE_TIME` (240 s) — the `_heat_purge_active` latch is set only by a `HEATING -> FAN` transition (cooling purges and manual `fan_mode: on` keep the plain dwell period). The 120 s dwell still gates every change, and new heat demand resumes heating immediately once dwell has expired.
 - **Manual setpoint override snap-back:** every manual setpoint change (WebUI `POST /api/setpoint` or `/api/setpoints`, or a Matter write on `occupiedCoolingSetpoint`/`occupiedHeatingSetpoint`) calls `utils.mark_setpoint_override()`, which writes `now + 3600` into `setpoint_override_until`. Each further manual change **restarts** the 60-minute timer. `_step()` calls `_check_setpoint_override()` first: once the deadline has passed it restores `set_temp_cool`/`set_temp_heat` from the `*_normal` files (snapped to whole degrees) and deletes the deadline file. Mode/fan changes do **not** touch the override.
 
 ## MQTT interface (`src/mqtt.py`)
@@ -238,7 +240,7 @@ via `utils.mark_setpoint_override()`; `GET /api/state` additionally returns
 
 ### Local demo mode (no hardware)
 
-The WebUI can run in a fully local, hardware-free demo mode that feeds it canned sensor data. `src/demo.py` generates a realistic per-room temperature model, an outdoor temperature (the ambient curve is also written to `outdoor_temp` and the `outdoor` history field so the outdoor sub-entry/chart render in demo mode), a populated 24 h history ring buffer, and a hysteresis/dwell-aware `hvac_action`, then keeps generating samples so the page auto-refresh feels live. Mode/fan/setpoint changes made in the UI are written to the demo data directory and picked up by the simulator on its next tick, so the dashboard is fully interactive.
+The WebUI can run in a fully local, hardware-free demo mode that feeds it canned sensor data. `src/demo.py` generates a realistic per-room temperature model, an outdoor temperature (the ambient curve is also written to `outdoor_temp` and the `outdoor` history field so the outdoor sub-entry/chart render in demo mode), a populated 24 h history ring buffer, and a hysteresis/dwell-aware `hvac_action`, then keeps generating samples so the page auto-refresh feels live. Mode/fan/setpoint changes made in the UI are written to the demo data directory and picked up by the simulator on its next tick, so the dashboard is fully interactive. Its control logic mirrors `src/control.py`: `HYSTERESIS`, `MIN_DWELL_SECONDS`, `HEAT_CUTOFF_OFFSET` (early heating cutoff) and `HEAT_PURGE_SECONDS` (extended post-heating fan purge) are the simulator's copies of the production constants, so demo heating cycles cut off at the heat setpoint line and show a 4-minute green fan-purge segment on the action bar.
 
 ```bash
 cd /path/to/repo

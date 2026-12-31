@@ -39,7 +39,7 @@ class ControlStateMachineTest(unittest.TestCase):
         self.env.restore()
 
     def daemon(self, action=None, elapsed=None,
-               startup_complete=None, start=None):
+               startup_complete=None, start=None, heat_purge_active=False):
         """
         Build a daemon.
 
@@ -60,6 +60,7 @@ class ControlStateMachineTest(unittest.TestCase):
             startup_complete=startup_complete,
             start_time=start,
             last_state_change=change,
+            heat_purge_active=heat_purge_active,
         )
 
     def seed(self, min_t=None, max_t=None, mode="heat", fan="auto",
@@ -113,12 +114,14 @@ class HeatingStateTests(ControlStateMachineTest):
 
     def test_heating_continues_until_satisfied(self):
         d = self.daemon(self.H.HEATING, elapsed=300)
-        self.seed(min_t=70.0, max_t=73.0, mode="heat")
+        # Off boundary is set_temp_heat + HYSTERESIS - HEAT_CUTOFF_OFFSET.
+        self.seed(min_t=69.9, max_t=73.0, mode="heat")
         self.assertEqual(self.desired(d), self.H.HEATING)
 
     def test_heating_exactly_satisfied_goes_to_fan_purge(self):
         d = self.daemon(self.H.HEATING, elapsed=300)
-        self.seed(min_t=70.5, max_t=73.0, mode="heat")
+        # With the 0.5 °F cutoff the off boundary is exactly the setpoint.
+        self.seed(min_t=70.0, max_t=73.0, mode="heat")
         self.assertEqual(self.desired(d), self.H.FAN)
 
     def test_heat_dead_band_from_idle_is_idle(self):
@@ -161,15 +164,16 @@ class HysteresisBoundaryTests(ControlStateMachineTest):
         self.seed(min_t=69.49, max_t=73.0, mode="heat")
         self.assertEqual(self.desired(d), self.H.HEATING)
 
-    def test_heat_off_boundary_is_half_degree_above_inclusive(self):
+    def test_heat_off_boundary_applies_cutoff_offset_inclusive(self):
         d = self.daemon(self.H.HEATING, elapsed=300)
-        # >= 70.5 satisfies -> fan purge
-        self.seed(min_t=70.5, max_t=73.0, mode="heat")
+        # >= set_temp_heat + HYSTERESIS - HEAT_CUTOFF_OFFSET (70.0 here)
+        # satisfies -> fan purge
+        self.seed(min_t=70.0, max_t=73.0, mode="heat")
         self.assertEqual(self.desired(d), self.H.FAN)
 
     def test_heat_just_below_off_boundary_keeps_heating(self):
         d = self.daemon(self.H.HEATING, elapsed=300)
-        self.seed(min_t=70.4, max_t=73.0, mode="heat")
+        self.seed(min_t=69.9, max_t=73.0, mode="heat")
         self.assertEqual(self.desired(d), self.H.HEATING)
 
     def test_cool_on_boundary_is_half_degree_above_strict(self):
@@ -353,7 +357,7 @@ class LoopBodyTests(ControlStateMachineTest):
 
     def test_step_allows_fan_purge_after_dwell(self):
         d = self.daemon(self.H.HEATING, elapsed=121)
-        self.seed(min_t=70.5, max_t=73.0, mode="heat")
+        self.seed(min_t=70.0, max_t=73.0, mode="heat")
         d._step()
         self.assertEqual(d.current_action, self.H.FAN)
         self.assertEqual(self.env.read_action(), "fan")
@@ -404,6 +408,98 @@ class StartupDelayTests(ControlStateMachineTest):
         d._step()
         self.assertEqual(d.current_action, self.H.HEATING)
         self.assertEqual(self.env.read_action(), "heating")
+
+
+class HeatPurgeTests(ControlStateMachineTest):
+    """Extended post-heating fan purge + early heating cutoff."""
+
+    def purge_daemon(self, elapsed):
+        """A daemon in a post-heating FAN purge, entered ``elapsed`` s ago."""
+        return self.daemon(self.H.FAN, elapsed=elapsed, heat_purge_active=True)
+
+    def test_heat_purge_holds_fan_past_min_dwell(self):
+        # Entering FAN from HEATING starts the purge latch.
+        d = self.daemon(self.H.HEATING, elapsed=300)
+        self.seed(min_t=70.0, max_t=73.0, mode="heat")
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        self.assertTrue(d._heat_purge_active)
+
+        # Inside MIN_DWELL_TIME nothing moves.
+        self.env.clock.advance(self.control.MIN_DWELL_TIME)
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        # Still holding at HEAT_PURGE_TIME - 1.
+        self.env.clock.advance(
+            self.control.HEAT_PURGE_TIME - self.control.MIN_DWELL_TIME - 1
+        )
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        self.assertEqual(self.env.read_action(), "fan")
+
+    def test_heat_purge_ends_at_heat_purge_time(self):
+        d = self.purge_daemon(elapsed=self.control.HEAT_PURGE_TIME - 1)
+        self.seed(min_t=70.0, max_t=73.0, mode="heat")
+        # One more second reaches HEAT_PURGE_TIME -> back to idle.
+        self.env.clock.advance(1)
+        d._step()
+        self.assertEqual(d.current_action, self.H.IDLE)
+        self.assertEqual(self.env.read_action(), "idle")
+        self.assertFalse(d._heat_purge_active)
+
+    def test_cooling_purge_stays_min_dwell_time(self):
+        d = self.daemon(self.H.COOLING, elapsed=300)
+        self.seed(min_t=73.0, max_t=77.5, mode="cool")
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        # A cooling purge must not latch the extended heat purge.
+        self.assertFalse(d._heat_purge_active)
+
+        self.env.clock.advance(self.control.MIN_DWELL_TIME)
+        d._step()
+        self.assertEqual(d.current_action, self.H.IDLE)
+
+    def test_manual_fan_on_to_auto_stays_min_dwell_time(self):
+        d = self.daemon(self.H.IDLE, elapsed=300, heat_purge_active=False)
+        self.seed(min_t=70.0, max_t=75.0, mode="heat", fan="on")
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        # Manual fan does not arm the heat purge latch.
+        self.assertFalse(d._heat_purge_active)
+
+        # Back to auto: still latched by the 120 s dwell, released right after.
+        self.seed(min_t=70.0, max_t=75.0, mode="heat", fan="auto")
+        self.env.clock.advance(self.control.MIN_DWELL_TIME - 1)
+        d._step()
+        self.assertEqual(d.current_action, self.H.FAN)
+        self.env.clock.advance(1)
+        d._step()
+        self.assertEqual(d.current_action, self.H.IDLE)
+        self.assertEqual(self.env.read_action(), "idle")
+        self.assertFalse(d._heat_purge_active)
+
+    def test_failsafe_during_heat_purge_forces_idle(self):
+        d = self.purge_daemon(elapsed=self.control.MIN_DWELL_TIME)
+        self.seed(min_t=DELETE_TEMP, max_t=DELETE_TEMP, mode="heat")
+        self.assertEqual(self.desired(d), self.H.IDLE)
+        d._step()
+        self.assertEqual(d.current_action, self.H.IDLE)
+
+    def test_new_heat_demand_resumes_heating_during_purge(self):
+        d = self.purge_daemon(elapsed=150)
+        self.seed(min_t=69.0, max_t=73.0, mode="heat")
+        self.assertLess(150, self.control.HEAT_PURGE_TIME)
+        d._step()
+        self.assertEqual(d.current_action, self.H.HEATING)
+        self.assertFalse(d._heat_purge_active)
+
+    def test_heat_purge_time_constant_value(self):
+        self.assertEqual(self.control.HEAT_PURGE_TIME, 240)
+        self.assertEqual(self.control.HEAT_CUTOFF_OFFSET, 0.5)
+        self.assertEqual(self.control.HEAT_CUTOFF_OFFSET,
+                         self.control.HYSTERESIS)
+        self.assertLess(self.control.HEAT_CUTOFF_OFFSET,
+                        2 * self.control.HYSTERESIS)
 
 
 if __name__ == "__main__":

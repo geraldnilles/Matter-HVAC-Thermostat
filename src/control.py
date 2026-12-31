@@ -53,6 +53,7 @@ class HvacAction(Enum):
 # Timing constants (seconds)
 STARTUP_DELAY = 60  # 60-second startup safety
 MIN_DWELL_TIME = 120  # 120-second minimum dwell time
+HEAT_PURGE_TIME = 240  # 240-second (4-min) post-heating fan purge
 POLL_INTERVAL = 1.0  # Main loop polling rate
 # Manual setpoint overrides live at utils.SETPOINT_OVERRIDE_DURATION (3600 s):
 # a WebUI/MQTT setpoint change is temporary and the normal (scheduled) pair is
@@ -60,6 +61,10 @@ POLL_INTERVAL = 1.0  # Main loop polling rate
 
 # Temperature constants
 HYSTERESIS = 0.5  # +/- 0.5°F (1°F total swing)
+# Early heating cutoff offset (°F) to compensate for residual heat coasting
+# during the post-cycle fan purge. Must remain strictly less than
+# 2 * HYSTERESIS so the off threshold stays above the on threshold.
+HEAT_CUTOFF_OFFSET = 0.5
 MIN_SETPOINT_GAP = 8.0  # Minimum 8°F between heat and cool setpoints
 
 
@@ -71,6 +76,7 @@ class ControlDaemon:
         self.last_state_change = 0
         self.startup_complete = False
         self.start_time = time.time()
+        self._heat_purge_active = False
         # Remember last enforced setpoints so we can anchor the
         # changed setpoint when the 8°F gap is violated (see
         # _enforce_setpoint_separation).
@@ -215,8 +221,14 @@ class ControlDaemon:
         """Write HVAC action to IPC file."""
         write_scalar(HVAC_ACTION_FILE, action.value)
         if action != self.current_action:
-            print(f"State change: {self.current_action.value} -> {action.value} "
+            prev_action = self.current_action
+            print(f"State change: {prev_action.value} -> {action.value} "
                   f"(dwell complete after {self._seconds_in_current_state():.1f}s)")
+            # Only a HEATING -> FAN transition starts an extended heat purge;
+            # cooling purges and manual fan-on keep the plain dwell period.
+            self._heat_purge_active = (
+                prev_action == HvacAction.HEATING and action == HvacAction.FAN
+            )
             self.last_state_change = time.time()
             self.current_action = action
     
@@ -252,9 +264,13 @@ class ControlDaemon:
             write_scalar(SET_TEMP_HEAT_FILE, set_temp_heat)
         
         # Determine what heating and cooling want to do
-        # Heating: compare min_temp (coldest room) against set_temp_heat
+        # Heating: compare min_temp (coldest room) against set_temp_heat.
+        # Cut off early by HEAT_CUTOFF_OFFSET to account for residual heat
+        # delivered during the post-cycle fan purge.
         heat_demand = min_temp < (set_temp_heat - HYSTERESIS)
-        heat_satisfied = min_temp >= (set_temp_heat + HYSTERESIS)
+        heat_satisfied = min_temp >= (
+            set_temp_heat + HYSTERESIS - HEAT_CUTOFF_OFFSET
+        )
         
         # Cooling: compare max_temp (hottest room) against set_temp_cool
         cool_demand = max_temp > (set_temp_cool + HYSTERESIS)
@@ -306,7 +322,14 @@ class ControlDaemon:
             desired = HvacAction.COOLING
         elif self.current_action in (HvacAction.HEATING, HvacAction.COOLING):
             # Post-cycle fan purge: when heating/cooling completes, run the
-            # fan for the minimum dwell time to extract residual thermal energy
+            # fan to extract residual thermal energy
+            desired = HvacAction.FAN
+        elif (
+            self.current_action == HvacAction.FAN
+            and self._heat_purge_active
+            and self._seconds_in_current_state() < HEAT_PURGE_TIME
+        ):
+            # Keep the fan running for the full post-heating purge window
             desired = HvacAction.FAN
         else:
             desired = HvacAction.IDLE

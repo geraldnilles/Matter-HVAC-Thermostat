@@ -16,6 +16,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from demo import (  # noqa: E402
+    HEAT_CUTOFF_OFFSET,
+    HEAT_PURGE_SECONDS,
     MAX_HISTORY,
     MIN_DWELL_SECONDS,
     DemoSimulator,
@@ -82,13 +84,14 @@ class TestActionSelection(unittest.TestCase):
         self.assertEqual(self._at(50.0, 78.0), "heating")
 
     def test_hysteresis_holds_heating_until_upper_edge(self):
-        # Currently heating; min crossed setpoint but not far enough to cut off.
-        self.assertEqual(self._at(68.2, 72.0, action="heating",
+        # Currently heating; the off edge is heat + HYSTERESIS -
+        # HEAT_CUTOFF_OFFSET (68.0 with the defaults), so 67.9 keeps heating.
+        self.assertEqual(self._at(67.9, 72.0, action="heating",
                                   since_before=MIN_DWELL_SECONDS + 1),
                          "heating")
-        # Crossing the upper edge releases heating into the post-cycle
-        # post-cycle fan purge (AGENTS.md), not straight to idle.
-        self.assertEqual(self._at(68.6, 72.0, action="heating",
+        # Crossing the edge releases heating into the post-cycle fan purge
+        # (AGENTS.md), not straight to idle.
+        self.assertEqual(self._at(68.0, 72.0, action="heating",
                                   since_before=MIN_DWELL_SECONDS + 1),
                          "fan")
 
@@ -195,6 +198,59 @@ class TestCLIOptions(unittest.TestCase):
         self.assertEqual(args.port, 8080)
         self.assertTrue(args.demo)
         self.assertEqual(args.data_dir, "/tmp/x")
+
+
+class TestHeatPurgeSimulator(unittest.TestCase):
+    """Extended post-heating fan purge mirrored from control.py."""
+
+    def setUp(self):
+        self.sim = DemoSimulator(mode="auto", fan="auto", cool=76.0, heat=68.0)
+        self.sim.now = 1000.0
+        self.sim.action_since = self.sim.now - HEAT_PURGE_SECONDS - 1
+
+    def _at(self, min_t, max_t, action=None, since_before=None):
+        if action is not None:
+            self.sim.action = action
+        if since_before is not None:
+            self.sim.action_since = self.sim.now - since_before
+        return self.sim.choose_action(min_t, max_t, self.sim.now)
+
+    def test_heating_purge_holds_until_heat_purge_seconds(self):
+        # A heating-cycle FAN latch keeps the blower running past MIN_DWELL.
+        self.sim._heat_purge_active = True
+        self.assertEqual(self._at(70.0, 72.0, action="fan",
+                                  since_before=MIN_DWELL_SECONDS),
+                         "fan")
+        self.assertEqual(self._at(70.0, 72.0, action="fan",
+                                  since_before=HEAT_PURGE_SECONDS - 1),
+                         "fan")
+        self.assertEqual(self._at(70.0, 72.0, action="fan",
+                                  since_before=HEAT_PURGE_SECONDS),
+                         "idle")
+
+    def test_cooling_purge_releases_at_min_dwell(self):
+        # Cooling never sets the heat-purge latch.
+        self.sim._heat_purge_active = False
+        self.assertEqual(self._at(73.0, 74.0, action="fan",
+                                  since_before=MIN_DWELL_SECONDS),
+                         "idle")
+
+    def test_heating_to_fan_sets_purge_latch(self):
+        # Drive a real step: heating satisfied -> fan, latch armed.
+        self.sim.heat = 68.0
+        self.sim.action = "heating"
+        self.sim.action_since = self.sim.now - MIN_DWELL_SECONDS - 1
+        room = type(self.sim.rooms[0])(name="r", offset=0.0, temp=68.0)
+        self.sim.rooms = [room]
+        self.sim._step(write_ipc=False)
+        self.assertEqual(self.sim.action, "fan")
+        self.assertTrue(self.sim._heat_purge_active)
+
+
+class TestHeatCutoffSimulator(unittest.TestCase):
+    def test_cutoff_offset_constant(self):
+        self.assertEqual(HEAT_CUTOFF_OFFSET, 0.5)
+        self.assertEqual(HEAT_PURGE_SECONDS, 240)
 
 
 if __name__ == "__main__":
