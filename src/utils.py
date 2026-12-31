@@ -8,6 +8,7 @@ All writes to shared state files must be atomic to prevent race conditions.
 import os
 import math
 import json
+import time
 from pathlib import Path
 
 # IPC directory (tmpfs)
@@ -23,7 +24,15 @@ SYSTEM_MODE_FILE = IPC_DIR / "system_mode"
 FAN_MODE_FILE = IPC_DIR / "fan_mode"
 SET_TEMP_COOL_FILE = IPC_DIR / "set_temp_cool"
 SET_TEMP_HEAT_FILE = IPC_DIR / "set_temp_heat"
+# The "normal" (scheduled) pair a manual adjustment snaps back to.
+SET_TEMP_COOL_NORMAL_FILE = IPC_DIR / "set_temp_cool_normal"
+SET_TEMP_HEAT_NORMAL_FILE = IPC_DIR / "set_temp_heat_normal"
+# Epoch seconds at which a manual setpoint override expires (absent when none).
+SETPOINT_OVERRIDE_FILE = IPC_DIR / "setpoint_override_until"
 HVAC_ACTION_FILE = IPC_DIR / "hvac_action"
+
+# Seconds a manual setpoint change is held before reverting to the normal pair.
+SETPOINT_OVERRIDE_DURATION = 3600
 
 
 def round_degree(value: float) -> float:
@@ -215,3 +224,52 @@ def write_json(filepath: Path, data) -> None:
     # Use compact separators for efficiency
     content = json.dumps(data, separators=(',', ':'))
     atomic_write(filepath, content)
+
+
+# --------------------------------------------------------------------------- #
+# Manual setpoint override helpers
+# --------------------------------------------------------------------------- #
+# Rationale: the systemd schedule timers define the "normal" setpoints. A
+# manual adjustment (WebUI / MQTT) is temporary: it lasts for
+# SETPOINT_OVERRIDE_DURATION seconds and then snaps back to the normal pair.
+# The deadline lives in its own IPC file so it survives daemon restarts and
+# concurrent writers (WebUI, MQTT) can each refresh it atomically.
+# --------------------------------------------------------------------------- #
+
+
+def mark_setpoint_override(now: float | None = None) -> float:
+    """
+    Record a manual setpoint adjustment and (re)start the override timer.
+
+    Every call replaces the deadline with ``now + SETPOINT_OVERRIDE_DURATION``,
+    so repeated manual adjustments keep pushing the snap-back out.
+
+    Args:
+        now: Override for the current time (tests); defaults to ``time.time()``.
+
+    Returns:
+        The new deadline (epoch seconds).
+    """
+    if now is None:
+        now = time.time()
+    deadline = now + SETPOINT_OVERRIDE_DURATION
+    write_scalar(SETPOINT_OVERRIDE_FILE, deadline)
+    return deadline
+
+
+def read_setpoint_override_deadline() -> float | None:
+    """
+    Read the override deadline (epoch seconds).
+
+    Returns:
+        The deadline, or ``None`` when no manual override is active.
+    """
+    return read_float(SETPOINT_OVERRIDE_FILE)
+
+
+def clear_setpoint_override() -> None:
+    """Remove the override deadline file (no-op when already absent)."""
+    try:
+        SETPOINT_OVERRIDE_FILE.unlink()
+    except FileNotFoundError:
+        pass

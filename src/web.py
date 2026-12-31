@@ -24,11 +24,16 @@ from utils import (
     FAN_MODE_FILE,
     SET_TEMP_COOL_FILE,
     SET_TEMP_HEAT_FILE,
+    SET_TEMP_COOL_NORMAL_FILE,
+    SET_TEMP_HEAT_NORMAL_FILE,
+    SETPOINT_OVERRIDE_FILE,
     HVAC_ACTION_FILE,
     read_float,
     read_file,
     read_json,
     write_scalar,
+    mark_setpoint_override,
+    read_setpoint_override_deadline,
 )
 
 app = Flask(__name__)
@@ -51,6 +56,9 @@ _IPC_FILE_NAMES = {
     "FAN_MODE_FILE": "fan_mode",
     "SET_TEMP_COOL_FILE": "set_temp_cool",
     "SET_TEMP_HEAT_FILE": "set_temp_heat",
+    "SET_TEMP_COOL_NORMAL_FILE": "set_temp_cool_normal",
+    "SET_TEMP_HEAT_NORMAL_FILE": "set_temp_heat_normal",
+    "SETPOINT_OVERRIDE_FILE": "setpoint_override_until",
     "HVAC_ACTION_FILE": "hvac_action",
 }
 
@@ -104,6 +112,7 @@ def outdoor_configured() -> bool:
 def read_state():
     """Read current thermostat state from IPC files."""
     outdoor_temp = read_float(OUTDOOR_TEMP_FILE)
+    override_deadline = read_setpoint_override_deadline()
     return {
         "current_temp": read_float(CURRENT_TEMP_FILE),
         "min_temp": read_float(MIN_TEMP_FILE),
@@ -117,6 +126,11 @@ def read_state():
         "fan_mode": read_file(FAN_MODE_FILE, default="auto"),
         "set_temp_cool": read_float(SET_TEMP_COOL_FILE, default=74.0),
         "set_temp_heat": read_float(SET_TEMP_HEAT_FILE, default=70.0),
+        # The "normal" (scheduled) pair a manual override snaps back to.
+        "set_temp_cool_normal": read_float(SET_TEMP_COOL_NORMAL_FILE),
+        "set_temp_heat_normal": read_float(SET_TEMP_HEAT_NORMAL_FILE),
+        # Epoch seconds when the manual override expires (None when inactive).
+        "setpoint_override_until": override_deadline,
         "hvac_action": read_file(HVAC_ACTION_FILE, default="idle"),
         "history": read_json(HISTORY_FILE, default=[]),
     }
@@ -215,8 +229,16 @@ def set_setpoint():
         write_scalar(SET_TEMP_COOL_FILE, temp)
     else:
         write_scalar(SET_TEMP_HEAT_FILE, temp)
-    
-    return jsonify({"success": True, "type": setpoint_type, "value": temp})
+
+    # A manual adjustment is temporary: (re)start the 60-minute snap-back timer.
+    deadline = mark_setpoint_override()
+
+    return jsonify({
+        "success": True,
+        "type": setpoint_type,
+        "value": temp,
+        "setpoint_override_until": deadline,
+    })
 
 
 @app.route("/api/setpoints", methods=["POST"])
@@ -238,11 +260,15 @@ def set_setpoints():
     
     write_scalar(SET_TEMP_COOL_FILE, cool)
     write_scalar(SET_TEMP_HEAT_FILE, heat)
-    
+
+    # A manual adjustment is temporary: (re)start the 60-minute snap-back timer.
+    deadline = mark_setpoint_override()
+
     return jsonify({
         "success": True,
         "set_temp_cool": cool,
         "set_temp_heat": heat,
+        "setpoint_override_until": deadline,
     })
 
 

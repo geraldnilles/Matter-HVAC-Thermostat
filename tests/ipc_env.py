@@ -44,6 +44,9 @@ _FILE_NAMES = {
     "FAN_MODE_FILE": "fan_mode",
     "SET_TEMP_COOL_FILE": "set_temp_cool",
     "SET_TEMP_HEAT_FILE": "set_temp_heat",
+    "SET_TEMP_COOL_NORMAL_FILE": "set_temp_cool_normal",
+    "SET_TEMP_HEAT_NORMAL_FILE": "set_temp_heat_normal",
+    "SETPOINT_OVERRIDE_FILE": "setpoint_override_until",
     "HVAC_ACTION_FILE": "hvac_action",
 }
 

@@ -25,14 +25,22 @@ class ScheduleScriptTests(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="thermostat-schedule-"))
-        self._orig_heat = schedule.SET_TEMP_HEAT_FILE
-        self._orig_cool = schedule.SET_TEMP_COOL_FILE
-        schedule.SET_TEMP_HEAT_FILE = self.tmpdir / "set_temp_heat"
-        schedule.SET_TEMP_COOL_FILE = self.tmpdir / "set_temp_cool"
+        self._orig_paths = {}
+        # schedule writes the live pair, the normal pair, and clears the
+        # override deadline, so all of utils' setpoint paths must be redirected.
+        for attr in ("SET_TEMP_HEAT_FILE", "SET_TEMP_COOL_FILE",
+                     "SET_TEMP_HEAT_NORMAL_FILE", "SET_TEMP_COOL_NORMAL_FILE",
+                     "SETPOINT_OVERRIDE_FILE"):
+            self._orig_paths[attr] = getattr(utils, attr)
+            path = self.tmpdir / attr.lower().removesuffix("_file")
+            setattr(utils, attr, path)
+            setattr(schedule, attr, path)
 
     def tearDown(self):
-        schedule.SET_TEMP_HEAT_FILE = self._orig_heat
-        schedule.SET_TEMP_COOL_FILE = self._orig_cool
+        for attr, path in self._orig_paths.items():
+            setattr(utils, attr, path)
+            if hasattr(schedule, attr):
+                setattr(schedule, attr, path)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def read_heat(self):

@@ -57,6 +57,9 @@ F_SYSTEM_MODE = "system_mode"
 F_FAN_MODE = "fan_mode"
 F_SET_COOL = "set_temp_cool"
 F_SET_HEAT = "set_temp_heat"
+F_SET_COOL_NORMAL = "set_temp_cool_normal"
+F_SET_HEAT_NORMAL = "set_temp_heat_normal"
+F_OVERRIDE_UNTIL = "setpoint_override_until"
 F_ACTION = "hvac_action"
 
 # Per-room offsets (°F) above ambient give rooms distinct temperatures so the
@@ -110,6 +113,10 @@ class DemoSimulator:
         self.fan = fan
         self.cool = float(cool)
         self.heat = float(heat)
+        # The "normal" pair a manual override snaps back to. There is no
+        # schedule in demo mode, so the configured simulation defaults are it.
+        self.normal_cool = self.cool
+        self.normal_heat = self.heat
 
         self.now = now if now is not None else time.time()
         self.action = "idle"
@@ -281,6 +288,12 @@ class DemoSimulator:
         write_scalar(d / F_FAN_MODE, self.fan)
         write_scalar(d / F_SET_COOL, self.cool)
         write_scalar(d / F_SET_HEAT, self.heat)
+        # Normal pair the manual-override snap-back reverts to (written once;
+        # an existing file — e.g. seeded by an earlier run — wins).
+        if not (d / F_SET_COOL_NORMAL).exists():
+            write_scalar(d / F_SET_COOL_NORMAL, self.normal_cool)
+        if not (d / F_SET_HEAT_NORMAL).exists():
+            write_scalar(d / F_SET_HEAT_NORMAL, self.normal_heat)
         write_scalar(d / F_ACTION, self.action)
         write_json(d / F_HISTORY, list(self.history))
 
@@ -302,6 +315,30 @@ class DemoSimulator:
         heat = read_float(self.data_dir / F_SET_HEAT)
         if heat is not None:
             self.heat = heat
+
+        # Mirror the control daemon's manual-override snap-back: once the
+        # 60-minute deadline passes, restore the normal (scheduled) pair.
+        self._revert_override_if_expired()
+
+    def _revert_override_if_expired(self):
+        """Snap back to the normal pair when the manual override has expired."""
+        deadline = read_float(self.data_dir / F_OVERRIDE_UNTIL)
+        if deadline is None or time.time() < deadline:
+            return False
+
+        normal_cool = read_float(self.data_dir / F_SET_COOL_NORMAL)
+        normal_heat = read_float(self.data_dir / F_SET_HEAT_NORMAL)
+        if normal_cool is not None:
+            self.cool = normal_cool
+        if normal_heat is not None:
+            self.heat = normal_heat
+
+        path = self.data_dir / F_OVERRIDE_UNTIL
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return True
 
     def seed_history(self, hours=24):
         """

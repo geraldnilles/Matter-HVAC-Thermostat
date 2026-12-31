@@ -104,6 +104,7 @@ sudo systemctl enable --now thermostat-schedule-morning.timer \
 
 - **Web UI** — open `http://<pi-ip>:5000` for the local control panel and 24-hour history graph.
 - **Matter (phone apps)** — the thermostat, fan, and outdoor temperature sensor self-register with the matterbridge-mqtt plugin over MQTT; pair matterbridge in Apple Home / Google Home and all three appear natively (Thermostat, Fan, Temperature Sensor). No YAML.
+- **Temporary setpoint changes** — a setpoint you adjust in the Web UI or in a phone app overrides the schedule for **60 minutes**, then the thermostat snaps back to the scheduled setpoints. Each new adjustment restarts the 60-minute timer; changing only the mode or fan does not start (or extend) it.
 
 ## Local demo mode (try the UI without hardware)
 

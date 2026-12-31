@@ -50,6 +50,7 @@ from utils import (
     read_float,
     read_file,
     write_scalar,
+    mark_setpoint_override,
 )
 
 DEFAULTS_PATH = Path("/etc/thermostat/defaults.json")
@@ -640,6 +641,7 @@ class MqttDaemon:
             print(f"Error: '{CLUSTER_THERMOSTAT}' write payload is not an object: {attrs!r}")
             return
 
+        setpoint_changed = False
         for attr, value in attrs.items():
             if attr == "systemMode":
                 mode = SYSTEM_MODE_FROM_MATTER.get(value)
@@ -649,10 +651,19 @@ class MqttDaemon:
                 write_scalar(SYSTEM_MODE_FILE, mode)
             elif attr == "occupiedCoolingSetpoint":
                 write_scalar(SET_TEMP_COOL_FILE, matter_to_fahrenheit(value))
+                setpoint_changed = True
             elif attr == "occupiedHeatingSetpoint":
                 write_scalar(SET_TEMP_HEAT_FILE, matter_to_fahrenheit(value))
+                setpoint_changed = True
             else:
                 print(f"Ignoring unsupported attribute write: {attr} = {value!r}")
+
+        # A manual setpoint change from a Matter controller is temporary: start
+        # (or restart) the 60-minute snap-back timer to the normal pair. One
+        # deadline for the whole batch, so a combined heat+cool write counts as
+        # a single manual adjustment.
+        if setpoint_changed:
+            mark_setpoint_override()
 
     def _apply_fan_attributes(self, attrs):
         """

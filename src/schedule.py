@@ -16,6 +16,9 @@ from utils import (
     round_degree,
     SET_TEMP_COOL_FILE,
     SET_TEMP_HEAT_FILE,
+    SET_TEMP_COOL_NORMAL_FILE,
+    SET_TEMP_HEAT_NORMAL_FILE,
+    clear_setpoint_override,
     write_scalar,
 )
 
@@ -26,12 +29,20 @@ def apply_setpoints(heat: float, cool: float) -> None:
 
     Both setpoints are snapped to the nearest whole degree °F before writing,
     consistent with every other setpoint writer (MQTT, WebUI, control).
+
+    The pair is written twice: to the live ``set_temp_*`` files (used for
+    control) and to the ``set_temp_*_normal`` files that a manual override
+    reverts to. Any pending manual override is cancelled, since the schedule
+    just redefined the normal temperature.
     """
     heat = round_degree(heat)
     cool = round_degree(cool)
 
     write_scalar(SET_TEMP_HEAT_FILE, heat)
     write_scalar(SET_TEMP_COOL_FILE, cool)
+    write_scalar(SET_TEMP_HEAT_NORMAL_FILE, heat)
+    write_scalar(SET_TEMP_COOL_NORMAL_FILE, cool)
+    clear_setpoint_override()
 
     print(f"Applied schedule setpoints: heat={heat:.0f}°F cool={cool:.0f}°F")
 

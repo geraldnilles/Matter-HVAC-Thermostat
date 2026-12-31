@@ -27,6 +27,9 @@ class SetupEnv:
         "FAN_MODE_FILE",
         "SET_TEMP_COOL_FILE",
         "SET_TEMP_HEAT_FILE",
+        "SET_TEMP_COOL_NORMAL_FILE",
+        "SET_TEMP_HEAT_NORMAL_FILE",
+        "SETPOINT_OVERRIDE_FILE",
     )
 
     def __init__(self):

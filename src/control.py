@@ -20,9 +20,13 @@ from utils import (
     FAN_MODE_FILE,
     SET_TEMP_COOL_FILE,
     SET_TEMP_HEAT_FILE,
+    SET_TEMP_COOL_NORMAL_FILE,
+    SET_TEMP_HEAT_NORMAL_FILE,
     HVAC_ACTION_FILE,
     read_float,
     read_file,
+    read_setpoint_override_deadline,
+    clear_setpoint_override,
     write_scalar,
 )
 
@@ -50,6 +54,9 @@ class HvacAction(Enum):
 STARTUP_DELAY = 60  # 60-second startup safety
 MIN_DWELL_TIME = 120  # 120-second minimum dwell time
 POLL_INTERVAL = 1.0  # Main loop polling rate
+# Manual setpoint overrides live at utils.SETPOINT_OVERRIDE_DURATION (3600 s):
+# a WebUI/MQTT setpoint change is temporary and the normal (scheduled) pair is
+# restored by _check_setpoint_override() once its deadline passes.
 
 # Temperature constants
 HYSTERESIS = 0.5  # +/- 0.5°F (1°F total swing)
@@ -141,6 +148,58 @@ class ControlDaemon:
         self._prev_heat = heat_temp
         return cool_temp, heat_temp
     
+    def _check_setpoint_override(self) -> bool:
+        """
+        Snap the setpoints back to the normal (scheduled) pair when a manual
+        override has expired.
+
+        A manual setpoint change from the WebUI or MQTT calls
+        ``utils.mark_setpoint_override()``, which records a deadline of
+        ``now + SETPOINT_OVERRIDE_DURATION`` (60 minutes) in
+        ``setpoint_override_until``. Each further manual change refreshes that
+        deadline. Here — in the control loop — we detect the expiry and restore
+        the ``set_temp_*_normal`` values written by the schedule, then delete the
+        deadline. Returns True when the setpoints were restored this cycle.
+
+        Missing normal files (e.g. a schedule has never run) simply leave the
+        live setpoints untouched; the stale deadline is still cleared so the
+        loop stops re-checking it.
+        """
+        deadline = read_setpoint_override_deadline()
+        if deadline is None:
+            return False
+        if time.time() < deadline:
+            return False
+
+        # A manual adjustment may have landed (and refreshed the deadline)
+        # since the check above; if so, leave this cycle's setpoints alone.
+        # Re-checking right before writing narrows that race to a few syscalls.
+        if read_setpoint_override_deadline() != deadline:
+            return False
+
+        normal_cool = read_float(SET_TEMP_COOL_NORMAL_FILE)
+        normal_heat = read_float(SET_TEMP_HEAT_NORMAL_FILE)
+
+        restored = []
+        if normal_cool is not None:
+            normal_cool = round_degree(normal_cool)
+            write_scalar(SET_TEMP_COOL_FILE, normal_cool)
+            restored.append(f"cool={normal_cool:.0f}°F")
+        if normal_heat is not None:
+            normal_heat = round_degree(normal_heat)
+            write_scalar(SET_TEMP_HEAT_FILE, normal_heat)
+            restored.append(f"heat={normal_heat:.0f}°F")
+
+        # Only clear the deadline we actually acted on, never a newer one.
+        if read_setpoint_override_deadline() == deadline:
+            clear_setpoint_override()
+
+        if restored:
+            print("Manual setpoint override expired, restored normal setpoints: "
+                  + " ".join(restored))
+            return True
+        return False
+
     def _read_inputs(self) -> dict:
         """Read all input files."""
         return {
@@ -293,6 +352,10 @@ class ControlDaemon:
             self.startup_complete = True
             self.last_state_change = time.time()  # Start dwell timer after init
             print("Startup complete, entering control loop")
+
+        # Revert a manual setpoint override once its 60-minute timer expires.
+        # Done before reading inputs so this cycle acts on the restored values.
+        self._check_setpoint_override()
 
         # Read all inputs
         inputs = self._read_inputs()

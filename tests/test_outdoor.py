@@ -121,7 +121,8 @@ class TestWebState(unittest.TestCase):
         for fname in ("CURRENT_TEMP_FILE", "MIN_TEMP_FILE", "MAX_TEMP_FILE",
                       "OUTDOOR_TEMP_FILE", "HISTORY_FILE", "SYSTEM_MODE_FILE",
                       "FAN_MODE_FILE", "SET_TEMP_COOL_FILE", "SET_TEMP_HEAT_FILE",
-                      "HVAC_ACTION_FILE"):
+                      "SET_TEMP_COOL_NORMAL_FILE", "SET_TEMP_HEAT_NORMAL_FILE",
+                      "SETPOINT_OVERRIDE_FILE", "HVAC_ACTION_FILE"):
             self._orig_paths[fname] = getattr(self.web, fname)
             setattr(self.web, fname, self.tmpdir / fname.lower().removesuffix("_file"))
         self._orig_defaults = self.web.DEFAULTS_PATH

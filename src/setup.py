@@ -15,6 +15,8 @@ from utils import (
     FAN_MODE_FILE,
     SET_TEMP_COOL_FILE,
     SET_TEMP_HEAT_FILE,
+    SET_TEMP_COOL_NORMAL_FILE,
+    SET_TEMP_HEAT_NORMAL_FILE,
     write_scalar,
     IPC_DIR,
 )
@@ -38,16 +40,24 @@ def initialize_ipc_files(config: dict) -> None:
     # Ensure IPC directory exists
     IPC_DIR.mkdir(parents=True, exist_ok=True)
     
-    # Map config keys to IPC files
-    mappings = {
-        "system_mode": SYSTEM_MODE_FILE,
-        "fan_mode": FAN_MODE_FILE,
-        "set_temp_cool": SET_TEMP_COOL_FILE,
-        "set_temp_heat": SET_TEMP_HEAT_FILE,
-    }
+    # Map config keys to IPC files: (config key, IPC path, fallback key).
+    # The ``set_temp_*_normal`` files hold the "normal" pair a manual override
+    # snaps back to. Their key is optional in defaults.json; when absent they
+    # are seeded from the matching initial setpoint.
+    mappings = [
+        ("system_mode", SYSTEM_MODE_FILE, None),
+        ("fan_mode", FAN_MODE_FILE, None),
+        ("set_temp_cool", SET_TEMP_COOL_FILE, None),
+        ("set_temp_heat", SET_TEMP_HEAT_FILE, None),
+        ("set_temp_cool_normal", SET_TEMP_COOL_NORMAL_FILE, "set_temp_cool"),
+        ("set_temp_heat_normal", SET_TEMP_HEAT_NORMAL_FILE, "set_temp_heat"),
+    ]
     
-    for key, filepath in mappings.items():
-        if key not in config:
+    for key, filepath, fallback_key in mappings:
+        value = config.get(key)
+        if value is None and fallback_key is not None:
+            value = config.get(fallback_key)
+        if value is None:
             continue
         if filepath.exists():
             # Pre-existing state wins: never clobber values already present in
@@ -57,8 +67,8 @@ def initialize_ipc_files(config: dict) -> None:
             print(f"Skipped {filepath}: already exists, preserving existing value")
             continue
         # First boot (or freshly wiped tmpfs): seed from defaults.json
-        write_scalar(filepath, config[key])
-        print(f"Initialized {filepath}: {config[key]}")
+        write_scalar(filepath, value)
+        print(f"Initialized {filepath}: {value}")
     
     print("Thermostat IPC initialization complete.")
 

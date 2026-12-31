@@ -49,9 +49,12 @@ All shared state lives in `/run/thermostat/` (tmpfs). **Every write must be atom
 | `fan_mode` | mqtt, web | `auto` \| `on` |
 | `set_temp_cool` | mqtt, web, control, schedule | Cooling setpoint °F |
 | `set_temp_heat` | mqtt, web, control, schedule | Heating setpoint °F |
+| `set_temp_cool_normal` | schedule, control, setup | The "normal" (scheduled) cooling setpoint a manual override snaps back to |
+| `set_temp_heat_normal` | schedule, control, setup | The "normal" (scheduled) heating setpoint a manual override snaps back to |
+| `setpoint_override_until` | web, mqtt (write), control (clears), schedule (clears) | Epoch seconds when the current manual setpoint override expires. **Absent when no override is active** |
 | `hvac_action` | control | `idle` \| `heating` \| `cooling` \| `fan` |
 
-All IPC files are created with mode `0644` (world-readable, owner-writable). The general concurrency rule is **single-writer, multiple-reader**, with one exception: `thermostat-mqtt`, `thermostat-web`, and the setpoint scheduler may all write to the `set_temp_*` and `mode` files. Writers always create a **unique** temporary file named `<target>.tmp.<PID>`, write content, flush + `fsync`, then atomically `os.replace()` to the destination so concurrent writers never corrupt each other's temporary buffers.
+All IPC files are created with mode `0644` (world-readable, owner-writable). The general concurrency rule is **single-writer, multiple-reader**, with one exception: `thermostat-mqtt`, `thermostat-web`, and the setpoint scheduler may all write to the `set_temp_*` and `mode` files (and to `setpoint_override_until`, which MQTT/WebUI refresh and the schedule clears). Writers always create a **unique** temporary file named `<target>.tmp.<PID>`, write content, flush + `fsync`, then atomically `os.replace()` to the destination so concurrent writers never corrupt each other's temporary buffers.
 
 Format rules: scalar files are UTF-8 text with exactly one trailing newline; structured files are compact JSON (`json.dumps(..., separators=(',', ':'))`). A bare value with no trailing newline, or NUL termination, is invalid. All timestamps (e.g., in `history.json`) are Unix epoch seconds.
 
@@ -97,7 +100,8 @@ On system boot, the one-shot `thermostat-setup` service (`src/setup.py`) copies 
 | matterbridge-mqtt device protocol (retained config/state/subscribe, write handling) for 3 devices: Thermostat, Fan, outdoor TemperatureSensor | `src/mqtt.py` |
 | Flask WebUI + REST API endpoints, history graph | `src/web.py`, `src/templates/index.html` |
 | Hardware-free canned-data simulator for the WebUI (local testing) | `src/demo.py` |
-| Timer-driven setpoint profile helper (one-shot, snap + atomic write) | `src/schedule.py` |
+| Timer-driven setpoint profile helper (one-shot, snap + atomic write to live **and** normal pair, cancels manual override) | `src/schedule.py` |
+| Manual-setpoint-override deadline helpers (`mark_setpoint_override`, `read_setpoint_override_deadline`, `clear_setpoint_override`, `SETPOINT_OVERRIDE_DURATION`) | `src/utils.py` |
 | Default config: sensor MAC allowlist, optional `outdoor_sensor`, initial modes/setpoints, MQTT broker + matterbridge topic/device_id | `config/defaults.json` |
 | systemd units and ordering (services + timers) | `systemd/*.service`, `systemd/*.timer` |
 | Install/packaging rules (`DESTDIR`/`PREFIX`/`SYSCONFDIR`/`UNITDIR`) | `Makefile` |
@@ -144,6 +148,7 @@ All defined as module-level constants in the daemons. They are safety- or comfor
 | MQTT `POLL_INTERVAL` | 5.0 s | state topic publish cadence |
 | sensor main loop sleep | 5 s | scan/aggregation cadence |
 | `SET_TEMP_COOL` / `SET_TEMP_HEAT` defaults | 74.0 / 70.0 °F | fallbacks in control/mqtt/web when IPC file missing |
+| `SETPOINT_OVERRIDE_DURATION` | 3600 s (60 min) | how long a manual setpoint change lasts before snapping back to the normal pair — `src/utils.py` |
 
 ## Sensor daemon behavior (`src/sensor.py`)
 
@@ -175,6 +180,7 @@ Data path: BLE advertisements → per-sensor rolling buffer → aggregation → 
 - The 120 s dwell timer blocks *all* state changes (checked before any write) — it is not bypassed by user commands. Example: if the user switches mode to `off` while actively cooling, the compressor keeps running until the full 120 s cooling cycle completes before relays drop.
 - **Startup safety rationale:** after a crash/restart the daemon's in-memory record of the last state change is lost, so the Control Daemon itself pauses `STARTUP_DELAY` (60 s) before any logic or `hvac_action` writes. The GPIO daemon adds a *separate* 60 s boot delay via `ExecStartPre=/bin/sleep 60` (compressor protection after power loss).
 - **Post-cycle fan purge:** When heating or cooling satisfies demand, the daemon transitions to `hvac_action = fan` for `MIN_DWELL_TIME` (120 s) before returning to `idle` (if `fan_mode: auto`), extracting residual thermal energy from the HVAC unit.
+- **Manual setpoint override snap-back:** every manual setpoint change (WebUI `POST /api/setpoint` or `/api/setpoints`, or a Matter write on `occupiedCoolingSetpoint`/`occupiedHeatingSetpoint`) calls `utils.mark_setpoint_override()`, which writes `now + 3600` into `setpoint_override_until`. Each further manual change **restarts** the 60-minute timer. `_step()` calls `_check_setpoint_override()` first: once the deadline has passed it restores `set_temp_cool`/`set_temp_heat` from the `*_normal` files (snapped to whole degrees) and deletes the deadline file. Mode/fan changes do **not** touch the override.
 
 ## MQTT interface (`src/mqtt.py`)
 
@@ -207,7 +213,7 @@ Topics:
 
 **Temperature Sensor (`TemperatureMeasurement`, cluster 0x402):** read-only, publishes `measuredValue` = `outdoor_temp` (°F) converted to hundredths of °C via `fahrenheit_to_matter()` (e.g. 72 °F → 2222). When `outdoor_temp` is missing (sensor unconfigured/stale) the daemon publishes nothing for this device (no retained `state`). The sensor's `write` topic is never subscribed. `TemperatureMeasurement` is not listed in the sensor `config`: the plugin auto-creates it with valid null `measuredValue`/`minMeasuredValue`/`maxMeasuredValue` defaults, which the retained `state` then fills.
 
-**Attribute mapping (verified against matterbridge-mqtt's `clusters.json` and matterbridge's `MatterbridgeThermostatServer` registry entry, which installs the Thermostat behavior with `AutoMode`, `Heating`, `Cooling` features):** temperatures are **hundredths of °C** (`localTemperature` for the indoor average, `outdoorTemperature` for the optional outdoor sensor when present); `systemMode` uses `SystemModeEnum` (`off`/`auto`/`cool`/`heat` → `0`/`1`/`3`/`4`); `thermostatRunningState` is a `RelayStateBitmap` object (`heat`/`cool`/`fan` camelCase bits mirroring `hvac_action`, plus `fan` when `fan_mode` is `on`); `thermostatRunningMode` is `Off`=0/`Cool`=3/`Heat`=4; `controlSequenceOfOperation` = `CoolingAndHeating` = 4; `minSetpointDeadBand` is in tenths of °C (44 ≈ 8 °F). Fixed attributes (limits 60–80 °F, dead band, control sequence) live in the retained `config`; live values go in `state`. Inbound setpoints are converted back to whole °F via `utils.round_degree()`; unknown attributes/clusters are logged and ignored. Identical consecutive state payloads are suppressed (echo loop prevention, since republished state is forwarded back to `write`).
+**Attribute mapping (verified against matterbridge-mqtt's `clusters.json` and matterbridge's `MatterbridgeThermostatServer` registry entry, which installs the Thermostat behavior with `AutoMode`, `Heating`, `Cooling` features):** temperatures are **hundredths of °C** (`localTemperature` for the indoor average, `outdoorTemperature` for the optional outdoor sensor when present); `systemMode` uses `SystemModeEnum` (`off`/`auto`/`cool`/`heat` → `0`/`1`/`3`/`4`); `thermostatRunningState` is a `RelayStateBitmap` object (`heat`/`cool`/`fan` camelCase bits mirroring `hvac_action`, plus `fan` when `fan_mode` is `on`); `thermostatRunningMode` is `Off`=0/`Cool`=3/`Heat`=4; `controlSequenceOfOperation` = `CoolingAndHeating` = 4; `minSetpointDeadBand` is in tenths of °C (44 ≈ 8 °F). Fixed attributes (limits 60–80 °F, dead band, control sequence) live in the retained `config`; live values go in `state`. Inbound setpoints are converted back to whole °F via `utils.round_degree()` and — being manual adjustments — (re)start the 60-minute snap-back timer via `utils.mark_setpoint_override()`; `systemMode`/`fanMode` writes do not. Unknown attributes/clusters are logged and ignored. Identical consecutive state payloads are suppressed (echo loop prevention, since republished state is forwarded back to `write`).
 
 MQTT config comes from the `mqtt` section of `defaults.json` (broker, port, username/password, `topic`, `device_id`); falls back to `localhost:1883`, base topic `matterbridge`, device id `thermostat`. On connect: publishes each device's `config` (+ Thermostat/Fan `subscribe`) and initial `state` (all retained), then subscribes the Thermostat and Fan `write` topics (never the read-only sensor's).
 
@@ -223,8 +229,12 @@ handling (`threaded=True`) and binds to `0.0.0.0:5000` in production.
 - `GET /api/state` — full state as JSON (includes `history`; adds `outdoor_temp` (nullable) and `outdoor_configured` (bool) for the informational outdoor sensor)
 - `POST /api/mode` — `{"mode": "off"|"cool"|"heat"|"auto"}`
 - `POST /api/fan` — `{"fan": "auto"|"on"}`
-- `POST /api/setpoint` — `{"type": "cool"|"heat", "value": <float>}` (single-setpoint override; retained for compatibility)
-- `POST /api/setpoints` — `{"delta": <float>}` — adjusts both setpoints together (used by WebUI +/- buttons)
+- `POST /api/setpoint` — `{"type": "cool"|"heat", "value": <float>}` (single-setpoint override; retained for compatibility). Restarts the 60-minute manual-override timer; response includes `setpoint_override_until`
+- `POST /api/setpoints` — `{"delta": <float>}` — adjusts both setpoints together (used by WebUI +/- buttons). Restarts the 60-minute manual-override timer; response includes `setpoint_override_until`
+
+Both setpoint endpoints and Matter setpoint writes record the override deadline
+via `utils.mark_setpoint_override()`; `GET /api/state` additionally returns
+`setpoint_override_until`, `set_temp_cool_normal` and `set_temp_heat_normal`.
 
 ### Local demo mode (no hardware)
 
@@ -255,6 +265,36 @@ setpoint profile by running `src/schedule.py --heat X --cool Y`:
 them atomically via `utils.write_scalar` (same as MQTT/WebUI). The 8°F gap is
 still enforced downstream by the control daemon. Both timers use
 `Persistent=true` so a missed firing runs on next boot.
+
+The pair written by the schedule is the **normal** setpoint pair: `apply_setpoints`
+writes the live `set_temp_cool`/`set_temp_heat` files *and* the
+`set_temp_cool_normal`/`set_temp_heat_normal` files, and clears any pending
+`setpoint_override_until` deadline (a schedule firing redefines normal, so a
+manual override in flight is cancelled rather than later reverting to a stale
+value). `thermostat-setup` seeds the `*_normal` files from the
+`set_temp_cool`/`set_temp_heat` defaults in `defaults.json` on first boot
+(existing files win, same contract as all other IPC files).
+
+### Manual setpoint override (60-minute snap-back)
+
+The schedule defines the "normal" temperature. A manual adjustment from the
+WebUI or MQTT is **temporary**: it holds for `SETPOINT_OVERRIDE_DURATION`
+(60 minutes) and then snaps back to the normal pair.
+
+| Event | Behaviour |
+|---|---|
+| Manual change | WebUI/MQTT writes `set_temp_*` and calls `mark_setpoint_override()` -> `setpoint_override_until = now + 3600` |
+| Repeated change | The deadline is overwritten, so the 60-minute window restarts on every manual adjustment |
+| Expiry | `control._check_setpoint_override()` (first thing in `_step()`) restores the `*_normal` values and deletes the deadline file |
+| Schedule firing | Writes a fresh normal pair and clears the deadline (cancels any override) |
+| Boot / reboot | `setpoint_override_until` lives in tmpfs like all IPC state, so it is gone after a reboot; `*_normal` is re-seeded by `thermostat-setup` |
+| Demo mode | `DemoSimulator._sync_from_ipc()` mirrors the revert (no schedule in demo, so the configured simulation setpoints are the normal pair) |
+
+`set_temp_cool_normal`/`set_temp_heat_normal` are absent on a system where the
+schedule has never run - an expiry then leaves the live setpoints alone and
+just clears the deadline. The `setpoint_override_until` and `*_normal` values are exposed
+in `GET /api/state` (for diagnostics/automation), but the snap-back is otherwise
+**deliberately hidden behaviour** — the WebUI dashboard does not surface it.
 
 ## Build, install & packaging
 
