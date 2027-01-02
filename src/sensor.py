@@ -31,7 +31,15 @@ from utils import (
     write_scalar,
     write_json,
     partition_sensors,
+    get_notify_config,
     IPC_DIR,
+)
+
+from notify import (
+    NtfyNotifier,
+    SensorStalenessMonitor,
+    PRIORITY_HIGH,
+    format_duration,
 )
 
 DEFAULTS_PATH = Path("/etc/thermostat/defaults.json")
@@ -121,6 +129,30 @@ class SensorDaemon:
             print(f"Outdoor sensor configured: {self.outdoor_mac} (informational only)")
         else:
             print("No outdoor sensor configured.")
+
+        # Battery-dead alerting: a sensor that stops advertising for a few
+        # minutes has almost certainly run out of battery. Configured from the
+        # optional ``notify`` block of defaults.json; disabled when no
+        # ``ntfy_topic`` is set.
+        self.notify_config = get_notify_config(config)
+        self.notifier = NtfyNotifier(
+            self.notify_config["server"], self.notify_config["topic"]
+        )
+        self.staleness_monitor = SensorStalenessMonitor(
+            stale_after=self.notify_config["stale_after"],
+            renotify_after=self.notify_config["renotify_after"],
+            enabled=self.notify_config["enabled"],
+        )
+        if self.notify_config["enabled"]:
+            print(
+                f"Sensor staleness alerts enabled: ntfy topic "
+                f"'{self.notify_config['topic']}' on "
+                f"{self.notify_config['server']} "
+                f"(alert after {self.notify_config['stale_after']:.0f}s silent, "
+                f"remind every {self.notify_config['renotify_after']:.0f}s)"
+            )
+        else:
+            print("Sensor staleness alerts disabled (no notify.ntfy_topic configured).")
 
     def _load_config(self) -> dict:
         """Load configuration from defaults.json (empty dict on failure)."""
@@ -300,6 +332,51 @@ class SensorDaemon:
 
         write_scalar(OUTDOOR_TEMP_FILE, round(outdoor, 2))
     
+    def _sensor_last_seen(self) -> dict[str, float | None]:
+        """Map every monitored sensor (label -> monotonic last-seen time)."""
+        seen: dict[str, float | None] = {}
+        for mac, buffer in self.sensors.items():
+            seen[self.allowlist.get(mac, mac)] = buffer.last_seen or None
+        if self.outdoor_buffer is not None:
+            seen["Outdoor"] = self.outdoor_buffer.last_seen or None
+        return seen
+
+    async def _check_sensor_staleness(self, mono_now: float):
+        """Alert via ntfy when a sensor stops advertising (battery dead)."""
+        if not self.staleness_monitor.enabled:
+            return
+
+        events = self.staleness_monitor.tick(mono_now, self._sensor_last_seen())
+        for kind, name, silence in events:
+            if kind == SensorStalenessMonitor.ALERT:
+                title = f"Thermostat sensor offline: {name}"
+                message = (
+                    f"The {name} temperature sensor has not been observed for "
+                    f"{format_duration(silence)}. Its battery has likely run "
+                    f"out - please recharge it."
+                )
+                print(f"ALERT: sensor '{name}' silent for {silence:.0f}s")
+                await self.notifier.publish(
+                    title, message, priority=PRIORITY_HIGH, tags=["battery", "warning"]
+                )
+            elif kind == SensorStalenessMonitor.REMINDER:
+                title = f"Thermostat sensor still offline: {name}"
+                message = (
+                    f"The {name} temperature sensor has now been silent for "
+                    f"{format_duration(silence)}. Please recharge its battery."
+                )
+                print(f"REMINDER: sensor '{name}' still silent ({silence:.0f}s)")
+                await self.notifier.publish(
+                    title, message, priority=PRIORITY_HIGH, tags=["battery"]
+                )
+            elif kind == SensorStalenessMonitor.RECOVERED:
+                title = f"Thermostat sensor back online: {name}"
+                message = f"The {name} temperature sensor is reporting again."
+                print(f"RECOVERED: sensor '{name}' is reporting again")
+                await self.notifier.publish(
+                    title, message, tags=["white_check_mark"]
+                )
+
     def _write_history_file(self):
         """Persist history to IPC file."""
         write_json(HISTORY_FILE, list(self.history))
@@ -372,6 +449,9 @@ class SensorDaemon:
                 self._update_history(mono_now, valid_sensors)
                 self._write_ipc_files(mono_now, valid_sensors)
                 self._write_history_file()
+
+                # 3. Battery-dead alerts for silent sensors
+                await self._check_sensor_staleness(mono_now)
                 
                 # Log status
                 stale_count = sum(

@@ -99,6 +99,76 @@ def partition_sensors(config: dict) -> tuple[dict, str | None]:
     return room_sensors, outdoor_mac
 
 
+# --------------------------------------------------------------------------- #
+# ntfy.sh staleness notifications
+# --------------------------------------------------------------------------- #
+# A Govee H5075 sensor that has not advertised for several minutes has almost
+# certainly run out of battery. The sensor daemon watches each configured
+# sensor's last advertisement and pushes an alert to the user's phone via
+# ntfy.sh (https://ntfy.sh, or any self-hosted ntfy server).
+#
+# The ``notify`` block in ``defaults.json`` is optional: an absent block or an
+# empty ``ntfy_topic`` disables notifications entirely.
+# --------------------------------------------------------------------------- #
+
+# Defaults used when the ``notify`` block omits a key.
+NTFY_DEFAULT_SERVER = "https://ntfy.sh"
+NOTIFY_STALE_AFTER_DEFAULT = 300.0  # 5 minutes of silence before alerting
+NOTIFY_RENOTIFY_AFTER_DEFAULT = 6 * 3600.0  # reminder while still silent
+
+
+def _positive_float(value, default: float) -> float:
+    """Return ``value`` as a positive float, or ``default`` when unusable."""
+    if isinstance(value, bool):  # bool is an int subclass; never a duration
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number <= 0:
+        return default
+    return number
+
+
+def get_notify_config(config: dict) -> dict:
+    """
+    Normalize the ``notify`` block of ``defaults.json`` into a settings dict.
+
+    Args:
+        config: Parsed ``defaults.json`` mapping.
+
+    Returns:
+        A dict with:
+          ``enabled``        - True when a non-empty ``ntfy_topic`` is set
+          ``topic``          - the ntfy topic to publish to ("" when disabled)
+          ``server``         - base URL of the ntfy server (no trailing slash)
+          ``stale_after``    - seconds of silence before the first alert
+          ``renotify_after`` - seconds between reminders while still silent
+    """
+    raw = config.get("notify")
+    if not isinstance(raw, dict):
+        raw = {}
+
+    topic = raw.get("ntfy_topic")
+    topic = topic.strip() if isinstance(topic, str) else ""
+
+    server = raw.get("ntfy_server")
+    server = server.strip() if isinstance(server, str) else ""
+    server = (server or NTFY_DEFAULT_SERVER).rstrip("/")
+
+    return {
+        "enabled": bool(topic),
+        "topic": topic,
+        "server": server,
+        "stale_after": _positive_float(
+            raw.get("stale_after_seconds"), NOTIFY_STALE_AFTER_DEFAULT
+        ),
+        "renotify_after": _positive_float(
+            raw.get("renotify_seconds"), NOTIFY_RENOTIFY_AFTER_DEFAULT
+        ),
+    }
+
+
 def atomic_write(filepath: Path, content: str) -> None:
     """
     Atomically write content to a file.

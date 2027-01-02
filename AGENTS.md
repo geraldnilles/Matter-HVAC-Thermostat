@@ -80,11 +80,21 @@ Mutable, authoritative defaults live in `/etc/thermostat/defaults.json` (in the 
     "password": "",
     "topic": "matterbridge",
     "device_id": "thermostat"
+  },
+  "notify": {
+    "ntfy_topic": "thermostat-sensor-alerts-bdc3c5efcf7752b1",
+    "ntfy_server": "https://ntfy.sh",
+    "stale_after_seconds": 300,
+    "renotify_seconds": 21600
   }
 }
 ```
 
 The optional top-level `outdoor_sensor` key names **one** MAC address for a Govee sensor mounted outside the house. Its reading is collected for information only — it is never averaged with the room sensors and never feeds the control daemon (an empty string disables the feature). The `sensors` map is the allowlist; only these MACs are ever decoded/processed. The `mqtt` object stores the broker host, port, optional username/password, the matterbridge-mqtt plugin base `topic`, and this device's `device_id` (the `<deviceId>` path segment in every published topic). The broker is **mosquitto** (default `localhost:1883`), the same broker the matterbridge-mqtt plugin subscribes to. Leave `username` / `password` as empty strings (`""`) for brokers that do not require authentication.
+
+The optional top-level `notify` block configures the **battery-dead alerts** sent to the phone through [ntfy.sh](https://ntfy.sh) (see `src/notify.py` and the *Sensor staleness notifications* section below). `ntfy_topic` is the arbitrary topic name you subscribe to in the ntfy phone app; it is the only required key (absent/blank disables notifications entirely). `ntfy_server` defaults to `https://ntfy.sh` (set it to a self-hosted ntfy instance if you run one). `stale_after_seconds` is how long a sensor may stay silent before the first alert (default 300 s = 5 min), and `renotify_seconds` is the interval between reminders while it stays silent (default 21600 s = 6 h). Non-positive/non-numeric values fall back to the defaults; parsing lives in `utils.get_notify_config()`.
+
+⚠️ **ntfy topics are public:** anyone who knows (or guesses) the topic name can publish to and read it. Use an unguessable topic name (the shipped default is randomly generated) and do not reuse a topic for anything sensitive.
 
 On system boot, the one-shot `thermostat-setup` service (`src/setup.py`) copies the scalar values (`system_mode`, `fan_mode`, `set_temp_cool`, `set_temp_heat`) present in `defaults.json` into the matching `/run/thermostat/` files. **Files that already exist are never overwritten** — state survives restarts, and an external backup/restore service may populate `/run/thermostat/` either before or after `thermostat-setup` runs without its values being clobbered.
 
@@ -101,8 +111,10 @@ On system boot, the one-shot `thermostat-setup` service (`src/setup.py`) copies 
 | Flask WebUI + REST API endpoints, history graph | `src/web.py`, `src/templates/index.html` |
 | Hardware-free canned-data simulator for the WebUI (local testing) | `src/demo.py` |
 | Timer-driven setpoint profile helper (one-shot, snap + atomic write to live **and** normal pair, cancels manual override) | `src/schedule.py` |
+| ntfy.sh battery-dead notifications: `NtfyNotifier` (JSON publish over HTTPS), `SensorStalenessMonitor` (edge-triggered alert/reminder/recovery state machine) | `src/notify.py` |
+| `notify` config block parsing/normalization (`get_notify_config`, `NOTIFY_STALE_AFTER_DEFAULT`, `NOTIFY_RENOTIFY_AFTER_DEFAULT`, `NTFY_DEFAULT_SERVER`) | `src/utils.py` |
 | Manual-setpoint-override deadline helpers (`mark_setpoint_override`, `read_setpoint_override_deadline`, `clear_setpoint_override`, `SETPOINT_OVERRIDE_DURATION`) | `src/utils.py` |
-| Default config: sensor MAC allowlist, optional `outdoor_sensor`, initial modes/setpoints, MQTT broker + matterbridge topic/device_id | `config/defaults.json` |
+| Default config: sensor MAC allowlist, optional `outdoor_sensor`, initial modes/setpoints, MQTT broker + matterbridge topic/device_id, ntfy `notify` block | `config/defaults.json` |
 | systemd units and ordering (services + timers) | `systemd/*.service`, `systemd/*.timer` |
 | Install/packaging rules (`DESTDIR`/`PREFIX`/`SYSCONFDIR`/`UNITDIR`) | `Makefile` |
 | Python deps: `flask`, `paho-mqtt`, `bleak` | `requirements.txt` |
@@ -151,6 +163,9 @@ All defined as module-level constants in the daemons. They are safety- or comfor
 | sensor main loop sleep | 5 s | scan/aggregation cadence |
 | `SET_TEMP_COOL` / `SET_TEMP_HEAT` defaults | 74.0 / 70.0 °F | fallbacks in control/mqtt/web when IPC file missing |
 | `SETPOINT_OVERRIDE_DURATION` | 3600 s (60 min) | how long a manual setpoint change lasts before snapping back to the normal pair — `src/utils.py` |
+| `NOTIFY_STALE_AFTER_DEFAULT` | 300 s (5 min) | sensor silence before the first battery-dead ntfy alert — `src/utils.py` (overridable per-install via `notify.stale_after_seconds`) |
+| `NOTIFY_RENOTIFY_AFTER_DEFAULT` | 21600 s (6 h) | reminder interval while a sensor stays silent — `src/utils.py` (overridable via `notify.renotify_seconds`) |
+| `PUBLISH_TIMEOUT` | 15 s | ntfy HTTP publish timeout — `src/notify.py` |
 
 ## Sensor daemon behavior (`src/sensor.py`)
 
@@ -166,7 +181,45 @@ Data path: BLE advertisements → per-sensor rolling buffer → aggregation → 
 - **Outdoor sensor (informational):** when `outdoor_sensor` is set, that MAC is decoded but kept in a *separate* buffer (and removed from the room allowlist, so it can never enter the aggregation). Its rolling average is written to `outdoor_temp` and stamped as the `outdoor` field on each `history.json` sample; it is cleared (file removed) when the sensor is stale. Room aggregation, failsafe, and HVAC control are completely unaffected. Works even during the total-room-failure failsafe, since the file is independent of `current_temp`.
 - **Total failure:** if *zero* sensors are valid, the daemon **deletes** the `current_temp` IPC file so the Control Daemon immediately sees missing sensor input and forces idle.
 - **24-hour history:** an in-RAM ring buffer sampled every 1 minute (`HISTORY_INTERVAL`), capped at `HISTORY_MAX_ENTRIES` (1440 = 24 h), persisted as `history.json`. Each entry stores Unix epoch `t`, `avg` °F (2 decimals), per-room `sensors` (each room's filtered 2-minute rolling average), and — when known — the informational `outdoor` reading plus `set_temp_cool` / `set_temp_heat` / `hvac_action` so the WebUI can render setpoints, the outdoor line, and an action bar aligned with the chart.
+- **Battery-dead alerts (ntfy.sh):** each 5-second tick also feeds every configured sensor's last-advertisement time to `SensorStalenessMonitor`; a sensor silent longer than `notify.stale_after_seconds` produces one alert, reminders every `notify.renotify_seconds`, and one "back online" message on recovery. See the *Sensor staleness notifications* section below.
 - **Scanner resilience:** restart BleakScanner whenever its D-Bus / BlueZ subscription silently stalls. Each 5-second loop tick compares wall-clock time to monotonic time; divergence over `CLOCK_JUMP_THRESHOLD` (10 s) signals an NTP step and restarts the scanner. If no advertisement arrives for `SCANNER_WATCHDOG_TIMEOUT` (45 s), the scanner is likewise restarted.
+
+## Sensor staleness notifications (`src/notify.py`)
+
+A Govee H5075 that has not advertised for a few minutes has almost certainly
+run out of battery. The sensor daemon therefore watches each configured sensor
+(room sensors **and** the optional outdoor sensor) and pushes a notification to
+the user's phone via [ntfy.sh](https://ntfy.sh).
+
+- **Config:** the optional `notify` block in `defaults.json`, normalized by
+  `utils.get_notify_config()` into `{enabled, topic, server, stale_after,
+  renotify_after}`. With no `ntfy_topic` the monitor is disabled and no network
+  calls are made.
+- **State machine:** `SensorStalenessMonitor.tick(now, last_seen)` is pure and
+  edge-triggered (monotonic timestamps, so NTP steps cannot cause a false
+  alert). Per sensor it emits `alert` exactly once when silence first reaches
+  `stale_after`, `reminder` every `renotify_after` while it stays silent, and
+  `recovered` once when it reports again (which resets the alert state for the
+  next outage). A sensor that has never been seen since start-up is measured
+  from the monitor's creation time, so a reboot does not immediately spam the
+  phone while the BLE scanner warms up.
+- **Transport:** `NtfyNotifier.publish()` POSTs ntfy's JSON body
+  (`topic`/`title`/`message`/`priority`/`tags`) to `<ntfy_server>/` using
+  stdlib `urllib` inside `asyncio.to_thread`, so the BLE event loop never
+  blocks. Failures are printed as warnings and never propagate (a dead network
+  must not stop sensor processing). Because the publish is awaited from the
+  loop tick, a hanging HTTP request can stretch one 5 s tick up to
+  `PUBLISH_TIMEOUT` (15 s); scanner callbacks keep running meanwhile and the
+  next tick resumes normally.
+- **Priorities/tags:** alerts and reminders use `priority: 4` (high) with
+  `battery`/`warning` tags; the recovery message uses the default priority
+  with a `white_check_mark` tag.
+- **Wiring:** `SensorDaemon.__init__` builds the notifier + monitor;
+  `_check_sensor_staleness(mono_now)` is awaited at the end of every loop tick
+  and `_sensor_last_seen()` maps display names (allowlist names, `"Outdoor"`)
+  to each buffer's `last_seen`.
+- **No new dependencies:** notifications use only the standard library
+  (`urllib`, `json`, `asyncio`), so `requirements.txt` is unchanged.
 
 ## Thermostat logic invariants (`src/control.py`)
 

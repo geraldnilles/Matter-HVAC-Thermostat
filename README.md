@@ -12,6 +12,7 @@ Built to be boring and reliable: no cloud, no app to install, no YAML to fiddle 
 - **Optional outdoor temperature** — configure one extra Govee sensor for outside. It is purely informational: its reading shows on the dashboard and history graph, and is exposed natively to Apple Home / Google Home both as the thermostat's `outdoorTemperature` and as a standalone Matter **Temperature Sensor** endpoint, but is never averaged with or allowed to influence the room temperatures.
 - **Protects your HVAC equipment** — 120-second minimum dwell between state changes (compressor protection), a 60-second startup delay, and normally-open relays so everything is OFF on power loss or reboot.
 - **Fails safe on bad data** — if sensor data goes stale, the HVAC is forced off instead of guessing.
+- **Phone alert when a sensor battery dies** — a Govee sensor that stops reporting for a few minutes gets a push notification to your phone through [ntfy.sh](https://ntfy.sh) (free, no account, no cloud account with us), so you know to recharge it before the thermostat loses a room.
 - **Setpoint protection** — heat and cool setpoints are kept at least 8 °F apart automatically.
 - **Automatic daily schedule** — systemd timers set the thermostat to a day profile (68/76 °F) at 6am and a night profile (67/75 °F) at 11pm.
 - **Built-in web interface** — a local Flask dashboard with a 24-hour temperature history graph (including the outdoor temperature when configured) and a color-coded HVAC action bar.
@@ -84,7 +85,8 @@ The daemons start in dependency order — setup → sensor → control → gpio/
 sudo apt install python3 python3-pip libgpiod2
 pip3 install -r requirements.txt          # flask, paho-mqtt, bleak
 
-# Configure (sensor MACs, optional outdoor_sensor MAC, mosquitto/matterbridge broker address, setpoints)
+# Configure (sensor MACs, optional outdoor_sensor MAC, mosquitto/matterbridge broker address,
+#   setpoints, and the ntfy topic for battery-dead alerts)
 #   edit config/defaults.json → this becomes /etc/thermostat/defaults.json
 
 # Install and enable all six services
@@ -105,6 +107,45 @@ sudo systemctl enable --now thermostat-schedule-morning.timer \
 - **Web UI** — open `http://<pi-ip>:5000` for the local control panel and 24-hour history graph.
 - **Matter (phone apps)** — the thermostat, fan, and outdoor temperature sensor self-register with the matterbridge-mqtt plugin over MQTT; pair matterbridge in Apple Home / Google Home and all three appear natively (Thermostat, Fan, Temperature Sensor). No YAML.
 - **Temporary setpoint changes** — a setpoint you adjust in the Web UI or in a phone app overrides the schedule for **60 minutes**, then the thermostat snaps back to the scheduled setpoints. Each new adjustment restarts the 60-minute timer; changing only the mode or fan does not start (or extend) it.
+
+## Battery-dead notifications (ntfy.sh)
+
+If a Govee sensor runs out of battery it simply stops reporting, and the
+thermostat quietly loses that room. To get told about it instead, the sensor
+daemon sends a push notification through [ntfy.sh](https://ntfy.sh) — a free
+notification service you read with the ntfy app (iOS / Android) or a web
+browser. No account is needed, and you don't need to open any ports on your Pi:
+the Pi *publishes* to `https://ntfy.sh` over HTTPS and your phone *subscribes*
+to the same topic.
+
+### Set it up (2 minutes)
+
+1. Pick a topic name — anything unique and hard to guess, e.g.
+   `thermostat-alerts-myhouse-9f3a2c71`. **Treat it like a password**: on
+   ntfy.sh anyone who knows the topic can read it. The default in
+   `config/defaults.json` is already randomly generated; you can use it as-is
+   or replace it with your own.
+2. Put it in `config/defaults.json` (`notify.ntfy_topic`) — this becomes
+   `/etc/thermostat/defaults.json` when installed — and restart the sensor
+   service: `sudo systemctl restart thermostat-sensor.service`.
+3. Install the **ntfy** app on your phone, tap *+* → *Subscribe to topic*, and
+   enter the same topic name. (Or just open `https://ntfy.sh/<your-topic>` in a
+   browser.)
+4. Check it works: `curl -d "test" https://ntfy.sh/<your-topic>` should make
+   your phone buzz.
+
+### What you'll receive
+
+| When | Notification |
+|---|---|
+| A sensor has been silent for `stale_after_seconds` (default **5 minutes**) | "Thermostat sensor offline: Bedroom" — the battery has likely run out |
+| It is still silent `renotify_seconds` later (default **6 hours**) | A reminder, so a long-dead sensor isn't forgotten |
+| It starts reporting again (battery recharged) | "Thermostat sensor back online: Bedroom" |
+
+Both room sensors and the optional outdoor sensor are watched. Leave
+`notify.ntfy_topic` empty to disable the feature completely. You can point
+`notify.ntfy_server` at a self-hosted ntfy server instead of `https://ntfy.sh`,
+and tune `notify.stale_after_seconds` / `notify.renotify_seconds` to taste.
 
 ## Local demo mode (try the UI without hardware)
 

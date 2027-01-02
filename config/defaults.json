@@ -15,5 +15,11 @@
     "password": "",
     "topic": "matterbridge",
     "device_id": "thermostat"
+  },
+  "notify": {
+    "ntfy_topic": "thermostat-sensor-alerts-bdc3c5efcf7752b1",
+    "ntfy_server": "https://ntfy.sh",
+    "stale_after_seconds": 300,
+    "renotify_seconds": 21600
   }
 }
